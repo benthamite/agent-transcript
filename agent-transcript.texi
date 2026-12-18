@@ -1,0 +1,331 @@
+\input texinfo    @c -*- texinfo -*-
+@c %**start of header
+@setfilename agent-transcript.info
+@settitle agent-transcript: Read Claude Code and Codex session logs
+@documentencoding UTF-8
+@documentlanguage en
+@c AUTO-GENERATED from README.org via ox-texinfo — do not edit manually.
+@c %**end of header
+
+@dircategory Emacs misc features
+@direntry
+* agent-transcript: (agent-transcript). Read Claude Code and Codex session logs.
+@end direntry
+
+@finalout
+@titlepage
+@title agent-transcript: Read Claude Code and Codex session logs
+@author Pablo Stafforini (@email{pablo@@stafforini.com})
+@end titlepage
+
+@contents
+
+@ifnottex
+@node Top
+@top agent-transcript: Read Claude Code and Codex session logs
+
+This manual describes the Emacs Lisp library @samp{agent-transcript.el}.
+
+@end ifnottex
+
+@menu
+* Overview::
+* Installation::
+* Reading a log::
+* What a record holds::
+* Indices::
+
+@detailmenu
+--- The Detailed Node Listing ---
+
+Reading a log
+
+* Records::
+* Reading a stretch::
+* Walking a whole file::
+
+What a record holds
+
+* Parts::
+* Prompts::
+* How a text is classified::
+* Known limits::
+
+Indices
+
+* Function index::
+* Variable index::
+
+@end detailmenu
+@end menu
+
+@node Overview
+@chapter Overview
+
+Claude Code and Codex record each session in a JSONL file: one JSON object@comma{} or @emph{record}@comma{} to a line.  Anything that shows or counts what happened in a session has to read those files@comma{} and two things about them are easy to get wrong.
+
+@itemize
+@item
+@strong{The files are long@comma{} and they grow while they are read.}  A log can have hundreds of megabytes@comma{} a single record can have several@comma{} and the last line may be half written.
+@item
+@strong{The role of a message does not say who wrote it.}  Both programs put text of their own in messages of the user: the instructions of a skill@comma{} reminders@comma{} the output of commands@comma{} the summary made by compaction.  Prompts can be in places where one does not look for them@comma{} too: Claude Code records a prompt typed while it works as an attachment.
+@end itemize
+
+@samp{agent-transcript} does these two things@comma{} and nothing else.  It reads a bounded stretch of a log@comma{} or a whole log in pieces@comma{} without losing a record or returning one twice.  And it says what each record holds: a prompt@comma{} a slash command@comma{} a reply@comma{} a tool call@comma{} text the program inserted@comma{} and so on@comma{} in the same terms for both programs.
+
+It is a library.  It has no commands@comma{} options or modes@comma{} it displays nothing@comma{} and it writes no files.  Two packages use it: @uref{https://github.com/benthamite/agent, agent}@comma{} which manages live sessions@comma{} and @uref{https://github.com/benthamite/agent-log, agent-log}@comma{} which renders logs as readable files.
+
+A short example@comma{} which returns the last prompts in a log without reading more than its last million bytes:
+
+@lisp
+(require 'agent-transcript)
+
+(defun my-last-prompts (file)
+  "Return the prompts near the end of FILE@comma{} a Claude Code log."
+  (plist-get (agent-transcript-read
+              file
+              (lambda (record)
+                (when-let* ((prompt (agent-transcript-prompt 'claude-code record)))
+                  (list prompt)))
+              :bytes 1000000)
+             :items))
+@end lisp
+
+@node Installation
+@chapter Installation
+
+@samp{agent-transcript} requires Emacs 29.1 or later@comma{} built with JSON support@comma{} and has no other dependencies.  A package that needs it can name it in its @samp{Package-Requires} header.  It is not in an archive@comma{} so your package manager must be told where it is.  With @uref{https://github.com/progfolio/elpaca, elpaca}:
+
+@lisp
+(use-package agent-transcript
+  :ensure (:host github :repo "benthamite/agent-transcript")
+  :defer t)
+@end lisp
+
+With @samp{package-vc}@comma{} which comes with Emacs:
+
+@lisp
+(package-vc-install "https://github.com/benthamite/agent-transcript")
+@end lisp
+
+@node Reading a log
+@chapter Reading a log
+
+There are two ways to read.  Use @code{agent-transcript-read} to get at a part of a log@comma{} such as its end or what was added since last time@comma{} at a cost that does not depend on the size of the file (@ref{Reading a stretch, , Reading a stretch}).  Use @code{agent-transcript-map-lines} when you need every line@comma{} or where each line is in the file (@ref{Walking a whole file, , Walking a whole file}).
+
+Both give positions in a file as @emph{byte offsets}@comma{} counted from 0.  Both follow symbolic links@comma{} and both decode whole lines only@comma{} so a character is never cut in two.
+
+@menu
+* Records::
+* Reading a stretch::
+* Walking a whole file::
+@end menu
+
+@node Records
+@section Records
+
+@findex agent-transcript-parse-line
+The function @code{agent-transcript-parse-line} takes the text of a line and returns its JSON object as a plist@comma{} or nil if the line does not hold one.  Objects inside the record are plists too@comma{} and arrays are lists.
+
+JSON @samp{null} becomes @code{:null} and @samp{false} becomes @code{:false}.  Both are non-nil in Lisp@comma{} so compare a flag with @code{t} rather than testing it alone:
+
+@lisp
+(eq (plist-get record :isMeta) t)
+@end lisp
+
+@node Reading a stretch
+@section Reading a stretch
+
+@findex agent-transcript-read
+The function @code{agent-transcript-read} reads the records in a stretch of a file.  Its arguments are the file@comma{} a function@comma{} and three optional keywords that set the limits:
+
+@itemize
+@item
+@code{:bytes}: the most bytes to read.  They are the last ones of the stretch.
+@item
+@code{:before}: the offset where the stretch ends.  The default is the end of the file.
+@item
+@code{:after}: an offset that the stretch does not start before.  The default is the beginning of the file.
+@end itemize
+
+The function is called with each record@comma{} oldest first@comma{} and returns a list of items@comma{} which can be nil or have more than one.  A line that is not a JSON object is passed over.  If the function signals an error@comma{} that record is passed over as well@comma{} and the error is written to the @samp{*Messages*} buffer@comma{} so that one odd record does not keep the rest of a log from being read.
+
+The value is a plist:
+
+@itemize
+@item
+@code{:items}: the items@comma{} oldest record first.
+@item
+@code{:before}: the offset to pass as @code{:before} for the stretch that precedes this one.  It is 0 when the start of the file has been reached.
+@item
+@code{:after}: the offset to pass as @code{:after} for what follows this stretch.
+@item
+@code{:size} and @code{:modified}: the size of the file in bytes@comma{} and the time it last changed as a number of seconds.
+@item
+@code{:gap}: non-nil when more than @code{:bytes} bytes followed @code{:after}@comma{} so that something between that offset and this stretch was not read.
+@end itemize
+
+Only complete records count.  One that the limits cut@comma{} and one still being written at the end of the file@comma{} are left out@comma{} and the offsets in the value are such that the next call finds them.  A record longer than @code{:bytes} can never be read that way; going backward@comma{} it is passed over.
+
+To page backward through a log@comma{} pass each @code{:before} on:
+
+@lisp
+(let (before pages)
+  (while (not (eql before 0))
+    (let ((page (agent-transcript-read file #'list
+                                       :bytes 100000 :before before)))
+      (push (plist-get page :items) pages)
+      (setq before (plist-get page :before))))
+  (apply #'append pages))
+@end lisp
+
+To follow a log that grows@comma{} pass each @code{:after} on.  If @code{:size} is smaller than it was@comma{} the file is not the one you read before@comma{} and you should start afresh.
+
+To learn only whether a file has changed@comma{} pass 0 as @code{:bytes}.  Nothing is read then@comma{} and only @code{:size} and @code{:modified} mean anything.
+
+@node Walking a whole file
+@section Walking a whole file
+
+@findex agent-transcript-map-lines
+The function @code{agent-transcript-map-lines} calls a function on each line of a file.  It reads the file in pieces@comma{} so neither the file nor a line can be too long for it.  The function gets three arguments: the text of the line@comma{} the offset where it starts@comma{} and the offset where the next one does.  The text is not parsed@comma{} so that you can reject a line by its look before paying for that; pass it to @code{agent-transcript-parse-line} when you want the record (@ref{Records, , Records}).
+
+Two keywords are optional:
+
+@itemize
+@item
+@code{:start}: the offset to start from@comma{} which must be the start of a line.
+@item
+@code{:continue-p}: a function of no arguments@comma{} called before each line.  The walk stops when it returns nil.
+@end itemize
+
+The value is the offset after the last line taken.  Pass it as @code{:start} to go on from there when the file has grown.
+
+A last line that has no newline yet is taken only if it is a whole JSON object.  Unlike in @code{agent-transcript-read}@comma{} an error in the function ends the walk.
+
+@lisp
+(let ((replies 0))
+  (agent-transcript-map-lines
+   file
+   (lambda (line _start _next)
+     (dolist (part (agent-transcript-parts
+                    'codex (agent-transcript-parse-line line)))
+       (when (eq (plist-get part :kind) 'reply)
+         (setq replies (1+ replies))))))
+  replies)
+@end lisp
+
+@node What a record holds
+@chapter What a record holds
+
+@menu
+* Parts::
+* Prompts::
+* How a text is classified::
+* Known limits::
+@end menu
+
+@node Parts
+@section Parts
+
+@findex agent-transcript-parts
+The function @code{agent-transcript-parts} takes a backend@comma{} which is the symbol @code{claude-code} or @code{codex}@comma{} and a record as @code{agent-transcript-parse-line} returns it.  It returns a list of @emph{parts}.  A record can have several@comma{} such as a text and an image@comma{} and most records of either program have none@comma{} since they hold nothing that was said or done.
+
+A part is a plist.  Its @code{:kind} is one of these symbols:
+
+@multitable {aaaaaaaaaaaaaa} {aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa} {aaaaaaaaaaaaaaaaaaaaaaaaaaa}
+@headitem Kind
+@tab What it is
+@tab Keys
+@item @code{prompt}
+@tab Text that someone submitted@comma{} or an image
+@tab @code{:text}@comma{} @code{:image}
+@item @code{command}
+@tab A slash command@comma{} as typed
+@tab @code{:text}
+@item @code{shell}
+@tab A command the user ran in the session with @samp{!}
+@tab @code{:text}
+@item @code{shell-output}
+@tab What that command printed
+@tab @code{:text}
+@item @code{reply}
+@tab Text the model wrote
+@tab @code{:text}
+@item @code{thinking}
+@tab The model's reasoning; the text is empty if not logged
+@tab @code{:text}
+@item @code{tool-call}
+@tab A call to a tool; the input is a plist
+@tab @code{:name}@comma{} @code{:input}
+@item @code{tool-result}
+@tab What a tool gave back: a string@comma{} or a list of blocks
+@tab @code{:content}
+@item @code{peer}
+@tab A message from another session or agent
+@tab @code{:text}@comma{} @code{:sender}@comma{} @code{:task}
+@item @code{inserted}
+@tab Text the program wrote in the place of the user's
+@tab @code{:text}@comma{} @code{:source}@comma{} @code{:name}
+@end multitable
+
+For an image@comma{} @code{:image} is non-nil and @code{:text} is @samp{[image]}.  The @code{:source} of an inserted text is a word or two that you can show: @samp{skill}@comma{} @samp{reminder}@comma{} @samp{compaction summary}@comma{} @samp{project instructions}@comma{} @samp{environment}@comma{} @samp{notification}@comma{} @samp{hook}@comma{} @samp{command output}@comma{} @samp{notice}@comma{} @samp{image}@comma{} or the name of the program when nothing more is known.  A skill has its @code{:name} as well.  The text of a @code{tool-result} is in its blocks of type @samp{text}@comma{} or @samp{input_text} in a Codex log.
+
+Every part also has @code{:time}@comma{} the time of the record as an ISO 8601 string@comma{} and @code{:sidechain}@comma{} which is non-nil when the record belongs to the conversation of a Claude Code subagent.  In the log of a subagent all records have that flag@comma{} so whether to leave them out depends on which log you read.
+
+A command that Codex runs for the user is in one record with its output@comma{} which gives a @code{shell} part and a @code{shell-output} part.  Claude Code writes two records.
+
+@node Prompts
+@section Prompts
+
+@findex agent-transcript-prompt
+The function @code{agent-transcript-prompt} answers the most common question about a record: what did the user say?  It takes the same arguments as @code{agent-transcript-parts} (@ref{Parts, , Parts}) and returns the text of the record's prompts and slash commands@comma{} or nil if it has none.  Images and the prompts of subagents do not count.
+
+@node How a text is classified
+@section How a text is classified
+
+Three rules decide whether a text in a message of the user is a prompt.  The first that applies wins.
+
+@enumerate
+@item
+@strong{The program's own label.}  Claude Code writes on many records where they came from@comma{} in @samp{origin.kind}@comma{} @samp{isMeta}@comma{} @samp{isCompactSummary} and@comma{} for what was queued while it worked@comma{} @samp{commandMode}.  Recent versions of Codex write a label for each text of a message@comma{} in @samp{content_item_kinds}.  A label settles the matter whatever the text looks like@comma{} so a prompt that quotes a tag is still a prompt.
+@item
+@strong{A known form.}  Older logs@comma{} and some records of recent ones@comma{} have no label.  A text without one is inserted only if it has one of a short list of forms: for Claude Code@comma{} an opening such as @samp{<system-reminder>}; for Codex@comma{} a text that is one known element from beginning to end@comma{} such as @samp{<environment_context>}.
+@item
+@strong{Otherwise it is a prompt.}  When a new version of either program inserts text in a form that is not known here@comma{} that text is shown as a prompt.  This is deliberate.  A stray text that is shown gets noticed@comma{} and a prompt that is hidden does not.
+@end enumerate
+
+Slash commands are the exception to the first rule.  Claude Code labels them as it does prompts@comma{} so they are told by their form.
+
+Neither program documents its log format@comma{} and both change it.  The comments in @samp{agent-transcript.el} say which versions its rules were last checked against.
+
+@node Known limits
+@section Known limits
+
+@itemize
+@item
+The notices Claude Code writes when you interrupt it@comma{} such as @samp{[Request interrupted by user]}@comma{} have no label@comma{} and count as prompts.
+@item
+Codex encrypts most messages between agents.  The part then has its @code{:sender} and perhaps its @code{:task}@comma{} and an empty @code{:text}.
+@item
+Codex records many things twice@comma{} once as a response item and once as an event.  Only response items are classified@comma{} so nothing is counted twice.
+@end itemize
+
+@node Indices
+@chapter Indices
+
+@menu
+* Function index::
+* Variable index::
+@end menu
+
+@node Function index
+@section Function index
+
+@printindex fn
+
+@node Variable index
+@section Variable index
+
+@printindex vr
+
+@bye

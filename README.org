@@ -1,0 +1,238 @@
+#+title: agent-transcript: Read Claude Code and Codex session logs
+#+author: Pablo Stafforini
+#+email: pablo@stafforini.com
+#+language: en
+#+options: ':t toc:t author:t email:t num:t
+#+startup: content
+#+export_file_name: agent-transcript.info
+#+texinfo_filename: agent-transcript.info
+#+texinfo_dir_category: Emacs misc features
+#+texinfo_dir_title: agent-transcript: (agent-transcript)
+#+texinfo_dir_desc: Read Claude Code and Codex session logs
+#+texinfo_header: @c AUTO-GENERATED from README.org via ox-texinfo — do not edit manually.
+
+This manual describes the Emacs Lisp library =agent-transcript.el=.
+
+* Overview
+:PROPERTIES:
+:CUSTOM_ID: h:overview
+:END:
+
+Claude Code and Codex record each session in a JSONL file: one JSON object, or /record/, to a line.  Anything that shows or counts what happened in a session has to read those files, and two things about them are easy to get wrong.
+
+- *The files are long, and they grow while they are read.*  A log can have hundreds of megabytes, a single record can have several, and the last line may be half written.
+- *The role of a message does not say who wrote it.*  Both programs put text of their own in messages of the user: the instructions of a skill, reminders, the output of commands, the summary made by compaction.  Prompts can be in places where one does not look for them, too: Claude Code records a prompt typed while it works as an attachment.
+
+=agent-transcript= does these two things, and nothing else.  It reads a bounded stretch of a log, or a whole log in pieces, without losing a record or returning one twice.  And it says what each record holds: a prompt, a slash command, a reply, a tool call, text the program inserted, and so on, in the same terms for both programs.
+
+It is a library.  It has no commands, options or modes, it displays nothing, and it writes no files.  Two packages use it: [[https://github.com/benthamite/agent][agent]], which manages live sessions, and [[https://github.com/benthamite/agent-log][agent-log]], which renders logs as readable files.
+
+A short example, which returns the last prompts in a log without reading more than its last million bytes:
+
+#+begin_src emacs-lisp
+(require 'agent-transcript)
+
+(defun my-last-prompts (file)
+  "Return the prompts near the end of FILE, a Claude Code log."
+  (plist-get (agent-transcript-read
+              file
+              (lambda (record)
+                (when-let* ((prompt (agent-transcript-prompt 'claude-code record)))
+                  (list prompt)))
+              :bytes 1000000)
+             :items))
+#+end_src
+
+* Installation
+:PROPERTIES:
+:CUSTOM_ID: h:installation
+:END:
+
+=agent-transcript= requires Emacs 29.1 or later, built with JSON support, and has no other dependencies.  A package that needs it can name it in its =Package-Requires= header.  It is not in an archive, so your package manager must be told where it is.  With [[https://github.com/progfolio/elpaca][elpaca]]:
+
+#+begin_src emacs-lisp
+(use-package agent-transcript
+  :ensure (:host github :repo "benthamite/agent-transcript")
+  :defer t)
+#+end_src
+
+With =package-vc=, which comes with Emacs:
+
+#+begin_src emacs-lisp
+(package-vc-install "https://github.com/benthamite/agent-transcript")
+#+end_src
+
+* Reading a log
+:PROPERTIES:
+:CUSTOM_ID: h:reading
+:END:
+
+There are two ways to read.  Use ~agent-transcript-read~ to get at a part of a log, such as its end or what was added since last time, at a cost that does not depend on the size of the file ([[#h:stretch][Reading a stretch]]).  Use ~agent-transcript-map-lines~ when you need every line, or where each line is in the file ([[#h:walk][Walking a whole file]]).
+
+Both give positions in a file as /byte offsets/, counted from 0.  Both follow symbolic links, and both decode whole lines only, so a character is never cut in two.
+
+** Records
+:PROPERTIES:
+:CUSTOM_ID: h:records
+:END:
+
+#+findex: agent-transcript-parse-line
+The function ~agent-transcript-parse-line~ takes the text of a line and returns its JSON object as a plist, or nil if the line does not hold one.  Objects inside the record are plists too, and arrays are lists.
+
+JSON =null= becomes ~:null~ and =false= becomes ~:false~.  Both are non-nil in Lisp, so compare a flag with ~t~ rather than testing it alone:
+
+#+begin_src emacs-lisp
+(eq (plist-get record :isMeta) t)
+#+end_src
+
+** Reading a stretch
+:PROPERTIES:
+:CUSTOM_ID: h:stretch
+:END:
+
+#+findex: agent-transcript-read
+The function ~agent-transcript-read~ reads the records in a stretch of a file.  Its arguments are the file, a function, and three optional keywords that set the limits:
+
+- ~:bytes~: the most bytes to read.  They are the last ones of the stretch.
+- ~:before~: the offset where the stretch ends.  The default is the end of the file.
+- ~:after~: an offset that the stretch does not start before.  The default is the beginning of the file.
+
+The function is called with each record, oldest first, and returns a list of items, which can be nil or have more than one.  A line that is not a JSON object is passed over.  If the function signals an error, that record is passed over as well, and the error is written to the =*Messages*= buffer, so that one odd record does not keep the rest of a log from being read.
+
+The value is a plist:
+
+- ~:items~: the items, oldest record first.
+- ~:before~: the offset to pass as ~:before~ for the stretch that precedes this one.  It is 0 when the start of the file has been reached.
+- ~:after~: the offset to pass as ~:after~ for what follows this stretch.
+- ~:size~ and ~:modified~: the size of the file in bytes, and the time it last changed as a number of seconds.
+- ~:gap~: non-nil when more than ~:bytes~ bytes followed ~:after~, so that something between that offset and this stretch was not read.
+
+Only complete records count.  One that the limits cut, and one still being written at the end of the file, are left out, and the offsets in the value are such that the next call finds them.  A record longer than ~:bytes~ can never be read that way; going backward, it is passed over.
+
+To page backward through a log, pass each ~:before~ on:
+
+#+begin_src emacs-lisp
+(let (before pages)
+  (while (not (eql before 0))
+    (let ((page (agent-transcript-read file #'list
+                                       :bytes 100000 :before before)))
+      (push (plist-get page :items) pages)
+      (setq before (plist-get page :before))))
+  (apply #'append pages))
+#+end_src
+
+To follow a log that grows, pass each ~:after~ on.  If ~:size~ is smaller than it was, the file is not the one you read before, and you should start afresh.
+
+To learn only whether a file has changed, pass 0 as ~:bytes~.  Nothing is read then, and only ~:size~ and ~:modified~ mean anything.
+
+** Walking a whole file
+:PROPERTIES:
+:CUSTOM_ID: h:walk
+:END:
+
+#+findex: agent-transcript-map-lines
+The function ~agent-transcript-map-lines~ calls a function on each line of a file.  It reads the file in pieces, so neither the file nor a line can be too long for it.  The function gets three arguments: the text of the line, the offset where it starts, and the offset where the next one does.  The text is not parsed, so that you can reject a line by its look before paying for that; pass it to ~agent-transcript-parse-line~ when you want the record ([[#h:records][Records]]).
+
+Two keywords are optional:
+
+- ~:start~: the offset to start from, which must be the start of a line.
+- ~:continue-p~: a function of no arguments, called before each line.  The walk stops when it returns nil.
+
+The value is the offset after the last line taken.  Pass it as ~:start~ to go on from there when the file has grown.
+
+A last line that has no newline yet is taken only if it is a whole JSON object.  Unlike in ~agent-transcript-read~, an error in the function ends the walk.
+
+#+begin_src emacs-lisp
+(let ((replies 0))
+  (agent-transcript-map-lines
+   file
+   (lambda (line _start _next)
+     (dolist (part (agent-transcript-parts
+                    'codex (agent-transcript-parse-line line)))
+       (when (eq (plist-get part :kind) 'reply)
+         (setq replies (1+ replies))))))
+  replies)
+#+end_src
+
+* What a record holds
+:PROPERTIES:
+:CUSTOM_ID: h:classification
+:END:
+
+** Parts
+:PROPERTIES:
+:CUSTOM_ID: h:parts
+:END:
+
+#+findex: agent-transcript-parts
+The function ~agent-transcript-parts~ takes a backend, which is the symbol ~claude-code~ or ~codex~, and a record as ~agent-transcript-parse-line~ returns it.  It returns a list of /parts/.  A record can have several, such as a text and an image, and most records of either program have none, since they hold nothing that was said or done.
+
+A part is a plist.  Its ~:kind~ is one of these symbols:
+
+| Kind           | What it is                                             | Keys                               |
+|----------------+--------------------------------------------------------+------------------------------------|
+| ~prompt~       | Text that someone submitted, or an image               | ~:text~, ~:image~                  |
+| ~command~      | A slash command, as typed                              | ~:text~                            |
+| ~shell~        | A command the user ran in the session with =!=         | ~:text~                            |
+| ~shell-output~ | What that command printed                              | ~:text~                            |
+| ~reply~        | Text the model wrote                                   | ~:text~                            |
+| ~thinking~     | The model's reasoning; the text is empty if not logged | ~:text~                            |
+| ~tool-call~    | A call to a tool; the input is a plist                 | ~:name~, ~:input~                  |
+| ~tool-result~  | What a tool gave back: a string, or a list of blocks   | ~:content~                         |
+| ~peer~         | A message from another session or agent                | ~:text~, ~:sender~, ~:task~        |
+| ~inserted~     | Text the program wrote in the place of the user's      | ~:text~, ~:source~, ~:name~        |
+
+For an image, ~:image~ is non-nil and ~:text~ is =[image]=.  The ~:source~ of an inserted text is a word or two that you can show: =skill=, =reminder=, =compaction summary=, =project instructions=, =environment=, =notification=, =hook=, =command output=, =notice=, =image=, or the name of the program when nothing more is known.  A skill has its ~:name~ as well.  The text of a ~tool-result~ is in its blocks of type =text=, or =input_text= in a Codex log.
+
+Every part also has ~:time~, the time of the record as an ISO 8601 string, and ~:sidechain~, which is non-nil when the record belongs to the conversation of a Claude Code subagent.  In the log of a subagent all records have that flag, so whether to leave them out depends on which log you read.
+
+A command that Codex runs for the user is in one record with its output, which gives a ~shell~ part and a ~shell-output~ part.  Claude Code writes two records.
+
+** Prompts
+:PROPERTIES:
+:CUSTOM_ID: h:prompts
+:END:
+
+#+findex: agent-transcript-prompt
+The function ~agent-transcript-prompt~ answers the most common question about a record: what did the user say?  It takes the same arguments as ~agent-transcript-parts~ ([[#h:parts][Parts]]) and returns the text of the record's prompts and slash commands, or nil if it has none.  Images and the prompts of subagents do not count.
+
+** How a text is classified
+:PROPERTIES:
+:CUSTOM_ID: h:rule
+:END:
+
+Three rules decide whether a text in a message of the user is a prompt.  The first that applies wins.
+
+1. *The program's own label.*  Claude Code writes on many records where they came from, in =origin.kind=, =isMeta=, =isCompactSummary= and, for what was queued while it worked, =commandMode=.  Recent versions of Codex write a label for each text of a message, in =content_item_kinds=.  A label settles the matter whatever the text looks like, so a prompt that quotes a tag is still a prompt.
+2. *A known form.*  Older logs, and some records of recent ones, have no label.  A text without one is inserted only if it has one of a short list of forms: for Claude Code, an opening such as =<system-reminder>=; for Codex, a text that is one known element from beginning to end, such as =<environment_context>=.
+3. *Otherwise it is a prompt.*  When a new version of either program inserts text in a form that is not known here, that text is shown as a prompt.  This is deliberate.  A stray text that is shown gets noticed, and a prompt that is hidden does not.
+
+Slash commands are the exception to the first rule.  Claude Code labels them as it does prompts, so they are told by their form.
+
+Neither program documents its log format, and both change it.  The comments in =agent-transcript.el= say which versions its rules were last checked against.
+
+** Known limits
+:PROPERTIES:
+:CUSTOM_ID: h:limits
+:END:
+
+- The notices Claude Code writes when you interrupt it, such as =[Request interrupted by user]=, have no label, and count as prompts.
+- Codex encrypts most messages between agents.  The part then has its ~:sender~ and perhaps its ~:task~, and an empty ~:text~.
+- Codex records many things twice, once as a response item and once as an event.  Only response items are classified, so nothing is counted twice.
+
+* Indices
+:PROPERTIES:
+:CUSTOM_ID: h:indices
+:END:
+
+** Function index
+:PROPERTIES:
+:INDEX: fn
+:CUSTOM_ID: h:function-index
+:END:
+
+** Variable index
+:PROPERTIES:
+:INDEX: vr
+:CUSTOM_ID: h:variable-index
+:END:
